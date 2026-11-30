@@ -416,50 +416,10 @@ async def on_payroll_paid(payload: dict, ctx) -> None:
 
 
 async def on_deal_handoff(payload: dict, ctx) -> None:
-    """Сделка отгружена → признание выручки (accrual по отгрузке, sales → finance).
+    """A won deal is a handoff to execution, not an accounting shipment.
 
-    Подписка на ``sales.deal.handoff``. Payload несёт ``amount`` (float, sell-total BYN);
-    оборачиваем ``Decimal(str())`` — float-drift недопустим для выручки собственника.
-
-    kind=``revenue_recognized`` — ОТДЕЛЬНЫЙ от ``receivable`` (cash-invoice):
-    summary.py и aging работают с ``receivable`` (cash-basis), P&L — с ``revenue_recognized``
-    (accrual-basis). Смешение = двойной счёт выручки.
-
-    Идемпотентность: повтор handoff по той же сделке НЕ задваивает проводку
-    (entity_ref="deal:<deal_id>" + kind="revenue_recognized").
-
-    ⚠ ACCRUAL подтверждён собственником 2026-06-28.
+    Keep the subscriber as a no-op for existing event registrations and replays.
+    Historical Payment rows are intentionally left untouched. Recognized revenue
+    comes from organization-scoped accounting entries, not this event.
     """
-    if ctx is None:
-        return
-    deal_id = payload.get("deal_id")
-    amount = _to_decimal(payload.get("amount"))
-    if amount <= 0 or deal_id is None:
-        return
-
-    from sqlalchemy import select
-
-    entity_ref = f"deal:{deal_id}"
-    existing = (
-        await ctx.session.execute(
-            select(Payment).where(
-                Payment.entity_ref == entity_ref,
-                Payment.kind == "revenue_recognized",
-            )
-        )
-    ).scalar_one_or_none()
-    if existing is not None:
-        return  # идемпотентность: один handoff → одна проводка выручки
-
-    number = payload.get("number", "")
-    ctx.session.add(
-        Payment(
-            ref=f"handoff:{deal_id}",
-            amount=amount,
-            status="pending",
-            kind="revenue_recognized",
-            deal_id=deal_id,
-            entity_ref=entity_ref,
-            description=f"Выручка сделка {number}",
-        )
-    )
+    return

@@ -47,7 +47,7 @@ class FinanceModule(ModuleContract):
         # HR → финансы (Р5): ФОТ начислен / выплачен
         core.subscribe("hr.payroll.accrued", on_payroll_accrued)
         core.subscribe("hr.payroll.paid", on_payroll_paid)
-        # sales → финансы (Р5): сделка отгружена → признание выручки (accrual по отгрузке)
+        # Handoff is not a shipment: the compatibility subscriber does not recognize revenue.
         core.subscribe("sales.deal.handoff", on_deal_handoff)
         core.register_widget(Widget("finance", "Финансы", source="finance.payments"))
 

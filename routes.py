@@ -6,13 +6,14 @@ import io
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.runtime.core import Core
 from core.runtime.deps import get_core, get_session
+from core.services.auth import get_current_user
 from modules.finance.allocation import apply_allocation, sum_allocations
 from modules.finance.models import BankAccount, BankTransaction, Payment, PaymentAllocation
 from modules.finance.schemas import (
@@ -53,29 +54,56 @@ async def get_aging(session: AsyncSession = Depends(get_session)):
 
 @router.get("/cashflow-forecast")
 async def get_cashflow_forecast(
-    weeks: int = 8,
+    request: Request,
+    response: Response,
+    weeks: int | None = None,
     mode: str = "week",
     days: int = 30,
     account_id: int | None = None,
+    organization_id: int | None = None,
+    as_of: date | None = None,
+    actual_from: date | None = None,
+    include_customer_expectations: bool = False,
     session: AsyncSession = Depends(get_session),
 ):
-    """Понедельный (mode='week') или подневный (mode='day') прогноз кэш-фло (Р4).
-
-    Опц. ``account_id`` — фильтр по банк-счёту (платежи без account_id — общий кэш,
-    не суммируются в выбранный счёт). Без ``account_id`` — все платежи.
-    """
+    """Organization forecasts can include an optional scenario with buyer promises."""
     from modules.finance.cashflow import cashflow_forecast
 
     if mode not in ("week", "day"):
         mode = "week"
+    days = max(1, min(days, 90))
+    if organization_id is not None:
+        from modules.accounting.routes import current_member
+        from modules.accounting.service import AccountingError
+        from modules.accounting.supplier_expense_calendar import today
+        from modules.finance.supplier_cashflow import forecast
+
+        _, role = await current_member(session, organization_id, get_current_user(request))
+        if include_customer_expectations and role not in {"accountant", "chief"}:
+            raise HTTPException(403, "Customer payment expectations require accounting write access")
+        if account_id is not None:
+            raise HTTPException(422, "Operational account_id cannot filter organization ledger data")
+        cutoff = as_of or today()
+        try:
+            result = await forecast(
+                session, organization_id, as_of=cutoff, actual_from=actual_from or cutoff.replace(day=1),
+                mode=mode, periods=days if mode == "day" else max(1, min(weeks if weeks is not None else 13, 52)),
+                include_customer_expectations=include_customer_expectations,
+            )
+            return {**result, "can_view_customer_expectations": role in {"accountant", "chief"}}
+        except AccountingError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        finally:
+            response.headers["Cache-Control"] = "private, no-store"
+    if as_of is not None or actual_from is not None or include_customer_expectations:
+        raise HTTPException(422, "Select an organization for a dated ledger forecast")
     return await cashflow_forecast(
         session,
-        weeks=max(1, min(weeks, 52)),
-        days=max(1, min(days, 90)),
-        mode=mode,  # type: ignore[arg-type]
+        weeks=max(1, min(weeks if weeks is not None else 8, 52)),
+        days=days,
+        mode=mode,
         account_id=account_id,
     )
-
 
 @router.get("/by-cost-center")
 async def get_by_cost_center(
@@ -83,10 +111,21 @@ async def get_by_cost_center(
     from_: str | None = None,
     to: str | None = None,
 ):
-    """Суммы расходов/доходов по центрам затрат за период (даты ISO)."""
-    from modules.finance.cost_center import group_by_cost_center
-
-    return await group_by_cost_center(session, _safe_date(from_), _safe_date(to))
+    """Legacy payment categories cannot establish cost-center attribution."""
+    if from_ and _safe_date(from_) is None:
+        raise HTTPException(status_code=400, detail="Некорректная дата from_")
+    if to and _safe_date(to) is None:
+        raise HTTPException(status_code=400, detail="Некорректная дата to")
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "code": "legacy_cost_center_requires_verified_attribution",
+            "message": "Центры затрат по платежам не подтверждены. Используйте контроль расходов в бухгалтерии; это отчёт по статьям расходов, не по центрам.",
+            "screen": "/erp/accounting",
+            "api": "/accounting/organizations/{org_id}/expense-actuals?year={year}&month={month}&currency=BYN&basis={basis}",
+        },
+        headers={"Cache-Control": "private, no-store"},
+    )
 
 
 @router.get("/margin/by-deal")
@@ -273,55 +312,23 @@ async def get_pnl(
     fmt: str | None = None,  # обратная совместимость: ?fmt=csv
     session: AsyncSession = Depends(get_session),
 ):
-    """P&L за период (accrual-basis). Все суммы — строки BYN (Decimal, без float-дрейфа).
-
-    ``period_from`` / ``period_to`` — ISO-даты; некорректный формат → 400.
-    ``?format=csv`` (или ``?fmt=csv``) — CSV-выгрузка для скачивания.
-
-    Источник выручки: ``kind=revenue_recognized`` (accrual по отгрузке, ``sales.deal.handoff``),
-    НЕ ``receivable`` (кассовые счета). Summary/aging по-прежнему работают с ``receivable``.
-    """
-    from modules.finance.pnl import pnl_report
-
-    # Валидация дат: некорректная ISO → 400
+    """Legacy endpoint: use the organization-scoped accounting ledger report."""
     from_dt = _safe_date(period_from)
     to_dt = _safe_date(period_to)
     if period_from and from_dt is None:
         raise HTTPException(status_code=400, detail=f"Некорректная дата period_from: {period_from!r}")
     if period_to and to_dt is None:
         raise HTTPException(status_code=400, detail=f"Некорректная дата period_to: {period_to!r}")
-
-    data = await pnl_report(session, from_dt, to_dt)
-
-    csv_requested = (format or fmt) == "csv"
-    if csv_requested:
-        period_label = f"{period_from or 'начало'} — {period_to or 'сейчас'}"
-        lines = [f"Показатель,Сумма BYN,Период {period_label}"]
-        for label, key in [
-            ("Выручка (признанная)", "revenue"),
-            ("Себестоимость (landed)", "cogs_gross"),
-            ("Компенсации по претензиям", "cogs_claim_refund"),
-            ("Себестоимость (нетто)", "cogs_net"),
-            ("Валовая прибыль", "gross_profit"),
-            ("Фрахт (брутто)", "freight_gross"),
-            ("Возврат фрахта", "freight_refund"),
-            ("Фрахт (нетто)", "freight_net"),
-            ("ФОТ", "payroll"),
-            ("Прочие операционные (opex)", "opex"),
-            ("Налоги", "tax"),
-            ("Банковские расходы", "bank_fee"),
-            ("Операционная прибыль", "operating_profit"),
-        ]:
-            lines.append(f"{label},{data[key]}")
-        csv_body = "\n".join(lines) + "\n"
-        fn = f"pnl_{period_from or 'all'}_{period_to or 'now'}.csv"
-        return Response(
-            content=csv_body,
-            media_type="text/csv",
-            headers={"Content-Disposition": f"attachment; filename={fn}"},
-        )
-
-    return data
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "code": "legacy_pnl_requires_organization_ledger",
+            "message": "Этот отчёт не подтверждает финансовый результат организации. Используйте отчёт бухгалтерской книги.",
+            "screen": "/erp/finance?tab=pnl",
+            "api": "/accounting/organizations/{org_id}/reports?start={start}&end={end}",
+        },
+        headers={"Cache-Control": "private, no-store"},
+    )
 
 
 def _safe_date(raw: str | None) -> date | None:
